@@ -46,6 +46,8 @@ pub struct MediaInfo {
     pub artist: String,
     /// Friendly name of the app that is playing ("Spotify", "Chrome" ...).
     pub source: String,
+    /// Number of eligible media sessions (when > 1, the notch shows a source switcher).
+    pub source_count: usize,
     /// The app's own id (AppUserModelId), to find its audio session.
     pub app_id: String,
     pub duration_ms: u64,
@@ -137,6 +139,7 @@ impl MediaInfo {
             || self.title != o.title
             || self.artist != o.artist
             || self.source != o.source
+            || self.source_count != o.source_count
             || self.duration_ms != o.duration_ms
             || self.shuffle != o.shuffle
             || self.repeat != o.repeat
@@ -153,6 +156,8 @@ pub enum Cmd {
     Seek(u64),
     Shuffle(bool),
     Repeat(RepeatMode),
+    /// Cycle to the next eligible media session when multiple music apps are active.
+    NextSource,
 }
 
 /// Starts the media thread. It polls twice a second and runs commands as they arrive.
@@ -167,6 +172,8 @@ pub fn spawn(hwnd: HWND, shared: Arc<Mutex<MediaInfo>>, lyrics: lyrics::Shared) 
             let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_MEDIA_CHANGED, WPARAM(0), LPARAM(0));
         };
         let mut manager: Option<Manager> = None;
+        let mut preferred: Option<String> = None;
+        let mut current_app = String::new();
         let mut key = String::new();
         let mut art: Option<Arc<Image>> = None;
         let mut art_tries = 0u32;
@@ -176,9 +183,16 @@ pub fn spawn(hwnd: HWND, shared: Arc<Mutex<MediaInfo>>, lyrics: lyrics::Shared) 
                 manager = Manager::RequestAsync().and_then(|op| op.join()).ok();
             }
             match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(Cmd::NextSource) => {
+                    if let Some(m) = &manager {
+                        if let Some(next) = next_source(m, &current_app) {
+                            preferred = Some(next);
+                        }
+                    }
+                }
                 Ok(cmd) => {
                     if let Some(m) = &manager {
-                        if let Err(e) = run(m, cmd) {
+                        if let Err(e) = run(m, cmd, preferred.as_deref()) {
                             eprintln!("media command {cmd:?} failed: {e}");
                         }
                     }
@@ -186,10 +200,14 @@ pub fn spawn(hwnd: HWND, shared: Arc<Mutex<MediaInfo>>, lyrics: lyrics::Shared) 
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
-            let (session, mut info) = match manager.as_ref().and_then(pick_session) {
+            let (session, mut info) = match manager.as_ref().and_then(|m| pick_session(m, preferred.as_deref())) {
                 Some((s, info)) => (Some(s), info),
                 None => (None, MediaInfo::default()),
             };
+            if preferred.as_deref().is_some_and(|p| p != info.app_id) {
+                preferred = None;
+            }
+            current_app = info.app_id.clone();
 
             let new_key = info.key();
             if new_key != key {
@@ -230,28 +248,69 @@ pub fn spawn(hwnd: HWND, shared: Arc<Mutex<MediaInfo>>, lyrics: lyrics::Shared) 
     tx
 }
 
-/// Picks the best media session across all active apps, ignoring browser
-/// livestreams and non-music videos and preferring dedicated music players.
-fn pick_session(m: &Manager) -> Option<(Session, MediaInfo)> {
-    let current_id = m
-        .GetCurrentSession()
-        .ok()
-        .and_then(|s| s.SourceAppUserModelId().ok())
-        .map(|s| s.to_string());
-    let sessions = m.GetSessions().ok()?;
-    let mut best: Option<((bool, bool, bool), Session, MediaInfo)> = None;
+/// Collects all eligible (non-ignored) media sessions in a stable order.
+fn eligible_sessions(m: &Manager) -> Vec<(Session, MediaInfo)> {
+    let Ok(sessions) = m.GetSessions() else { return Vec::new() };
+    let mut list = Vec::new();
     for session in sessions {
         let Ok((info, is_video)) = read(&session) else { continue };
         if is_ignored(&info.app_id, &info.title, &info.artist, info.duration_ms, is_video) {
             continue;
         }
-        let is_current = current_id.as_deref() == Some(info.app_id.as_str());
-        let rank = session_rank(&info.app_id, info.playing, is_current);
-        if best.as_ref().is_none_or(|(b, _, _)| rank > *b) {
-            best = Some((rank, session, info));
+        list.push((session, info));
+    }
+    list.sort_by(|(_, a), (_, b)| a.source.cmp(&b.source).then_with(|| a.app_id.cmp(&b.app_id)));
+    list
+}
+
+/// Picks the best media session across all active apps, honouring an explicit
+/// user selection while that app remains available.
+fn pick_session(m: &Manager, preferred: Option<&str>) -> Option<(Session, MediaInfo)> {
+    let mut list = eligible_sessions(m);
+    let count = list.len();
+    if count == 0 {
+        return None;
+    }
+    if let Some(pref) = preferred {
+        if let Some(i) = list.iter().position(|(_, info)| info.app_id == pref) {
+            let (s, mut info) = list.swap_remove(i);
+            info.source_count = count;
+            return Some((s, info));
         }
     }
-    best.map(|(_, s, info)| (s, info))
+    let current_id = m
+        .GetCurrentSession()
+        .ok()
+        .and_then(|s| s.SourceAppUserModelId().ok())
+        .map(|s| s.to_string());
+    let mut best_i = 0;
+    let mut best_rank = (false, false, false);
+    for (i, (_, info)) in list.iter().enumerate() {
+        let is_current = current_id.as_deref() == Some(info.app_id.as_str());
+        let rank = session_rank(&info.app_id, info.playing, is_current);
+        if i == 0 || rank > best_rank {
+            best_rank = rank;
+            best_i = i;
+        }
+    }
+    let (s, mut info) = list.swap_remove(best_i);
+    info.source_count = count;
+    Some((s, info))
+}
+
+/// Returns the app_id of the next eligible session after `current`.
+fn next_source(m: &Manager, current: &str) -> Option<String> {
+    let list = eligible_sessions(m);
+    let ids: Vec<&str> = list.iter().map(|(_, info)| info.app_id.as_str()).collect();
+    next_app_id(&ids, current)
+}
+
+fn next_app_id(ids: &[&str], current: &str) -> Option<String> {
+    if ids.len() < 2 {
+        return None;
+    }
+    let idx = ids.iter().position(|id| *id == current).map(|i| (i + 1) % ids.len()).unwrap_or(0);
+    Some(ids[idx].to_string())
 }
 
 fn read(session: &Session) -> Result<(MediaInfo, bool)> {
@@ -294,6 +353,7 @@ fn read(session: &Session) -> Result<(MediaInfo, bool)> {
             title: props.Title()?.to_string(),
             artist: clean_artist(&props.Artist()?.to_string()),
             source: friendly_source(&app_id),
+            source_count: 1,
             app_id,
             duration_ms,
             position_ms,
@@ -332,8 +392,8 @@ fn read_art(session: &Session) -> Result<Vec<u8>> {
     Ok(data.DetachPixelData()?.to_vec())
 }
 
-fn run(m: &Manager, cmd: Cmd) -> Result<()> {
-    let session = match pick_session(m) {
+fn run(m: &Manager, cmd: Cmd, preferred: Option<&str>) -> Result<()> {
+    let session = match pick_session(m, preferred) {
         Some((s, _)) => s,
         None => m.GetCurrentSession()?,
     };
@@ -351,6 +411,7 @@ fn run(m: &Manager, cmd: Cmd) -> Result<()> {
             };
             session.TryChangeAutoRepeatModeAsync(m)?
         }
+        Cmd::NextSource => return Ok(()),
     };
     op.join()?;
     Ok(())
@@ -526,5 +587,14 @@ mod tests {
         assert!(session_rank("Brave", true, true) > session_rank(spotify, false, false));
         // Paused Spotify beats paused browser.
         assert!(session_rank(spotify, false, false) > session_rank("Brave", false, true));
+    }
+
+    #[test]
+    fn cycles_sources() {
+        let ids = ["Brave", "Spotify"];
+        assert_eq!(next_app_id(&ids, "Brave").as_deref(), Some("Spotify"));
+        assert_eq!(next_app_id(&ids, "Spotify").as_deref(), Some("Brave"));
+        assert_eq!(next_app_id(&ids, "Other").as_deref(), Some("Brave"));
+        assert_eq!(next_app_id(&["Spotify"], "Spotify"), None);
     }
 }

@@ -124,6 +124,8 @@ pub enum Hit {
     /// The volume bar: click, drag or scroll to set the level.
     VolumeBar,
     Lyrics,
+    /// Switches to the next active music source when multiple are available.
+    NextSource,
     Settings,
     Page(usize),
     /// The tabs on the left and right edges that switch pages.
@@ -1088,6 +1090,31 @@ impl Renderer {
         if has_media {
             self.text(&s.media.title, &self.f.title, t1, fg, a)?;
             self.text(&s.media.artist, &self.f.body, t2, self.dim(), a)?;
+            if s.media.source_count > 1 {
+                let label = if s.media.source.is_empty() { "Switch" } else { &s.media.source };
+                let ph = 16.0;
+                let py = lerp(97.0, 94.0, k);
+                let pw = (self.measure(label, &self.f.small) + 28.0).min((col_r - tx).max(40.0));
+                let pill = D2D_RECT_F { left: tx, top: py, right: tx + pw, bottom: py + ph };
+                let hot = s.hv(Hit::NextSource);
+                unsafe {
+                    let rr = D2D1_ROUNDED_RECT { rect: pill, radiusX: ph / 2.0, radiusY: ph / 2.0 };
+                    self.rt.FillRoundedRectangle(&rr, &self.brush(fg, (0.10 + 0.10 * hot) * a)?);
+                }
+                let f = s.fl(Hit::NextSource);
+                if f > 0.005 {
+                    unsafe {
+                        let g = 3.0 * (1.0 - f);
+                        let pr = D2D_RECT_F { left: pill.left - g, top: pill.top - g, right: pill.right + g, bottom: pill.bottom + g };
+                        self.rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: pr, radiusX: ph / 2.0 + g, radiusY: ph / 2.0 + g }, &self.brush(accent, 0.7 * f * a)?, 1.5, None);
+                    }
+                }
+                let lr = D2D_RECT_F { left: pill.left + 8.0, right: pill.right - 18.0, ..pill };
+                let ir = D2D_RECT_F { left: pill.right - 18.0, right: pill.right - 4.0, ..pill };
+                self.text(label, &self.f.small, lr, mix(self.dim(), fg, 0.5 + 0.5 * hot), a)?;
+                self.text("\u{E8AB}", &self.f.icons_tiny, ir, mix(self.dim(), accent, 0.65 + 0.35 * hot), a)?;
+                hits.push((pill, Hit::NextSource));
+            }
         } else {
             self.text("Nothing playing", &self.f.title, t1, fg, a)?;
             self.text("Play something", &self.f.body, t2, self.dim(), a)?;

@@ -717,11 +717,14 @@ impl App {
             for _ in 0..frames {
             if demo {
                 // Lyrics shown are from a public-domain song (Robert Burns, 1788).
-                let m = if name.starts_with("music_wide") {
+                let mut m = if name.starts_with("music_wide") || name == "music_sources_wide.png" {
                     media::MediaInfo::demo("Blinding Lights", "The Weeknd", 200_000)
                 } else {
                     media::MediaInfo::demo("Auld Lang Syne", "Traditional", 214_000)
                 };
+                if name.starts_with("music_sources") {
+                    m.source_count = 2;
+                }
                 let lines = ["Should auld acquaintance be forgot,", "and never brought to mind?", "Should auld acquaintance be forgot,", "and auld lang syne?", "For auld lang syne, my dear,"];
                 let lines: Vec<(u64, String)> = lines.iter().enumerate().map(|(i, l)| (40_000 + i as u64 * 6_000, l.to_string())).collect();
                 a.lyrics.lock().unwrap().current = Some(lyrics::Lyrics { key: m.key(), lines: Arc::new(lines), synced: true });
@@ -773,6 +776,15 @@ impl App {
             self.page_pos = page as f32;
             save(self, name);
         }
+        // Multiple active music sources: switcher pill in narrow and wide music layouts.
+        self.page = 0;
+        self.page_pos = 0.0;
+        save(self, "music_sources.png");
+        self.lyrics_mode = false;
+        self.wide = 1.0;
+        save(self, "music_sources_wide.png");
+        self.lyrics_mode = true;
+        self.wide = 0.0;
         // The friends page: adding a friend (a code half typed) and the requests.
         self.page = 2;
         self.page_pos = 2.0;
@@ -1306,6 +1318,7 @@ impl App {
                 self.lyrics_mode = !self.lyrics_mode;
                 self.start_anim();
             }
+            Hit::NextSource => send(self, Cmd::NextSource),
             Hit::Settings => return true,
             Hit::Page(p) => self.set_page(p),
             Hit::PrevPage => self.set_page(self.page.saturating_sub(1)),
