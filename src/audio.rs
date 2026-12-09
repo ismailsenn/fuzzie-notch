@@ -80,6 +80,11 @@ impl Watcher {
     /// only. Call while the music page can be seen: the session list is
     /// refreshed every 2 s or when the app changes, the level on every call.
     pub fn track_app(&mut self, app_id: &str, friendly: &str) {
+        if app_id.is_empty() || crate::media::is_browser(app_id) || crate::media::is_browser(friendly) {
+            self.app = None;
+            self.app_last = None;
+            return;
+        }
         let stale = self.app.as_ref().is_none_or(|a| a.id != app_id || a.found.elapsed() > Duration::from_secs(2));
         if stale {
             let sessions = self.app_sessions(&app_keys(app_id, friendly)).unwrap_or_default();
@@ -138,7 +143,7 @@ impl Watcher {
                 let Ok(c2) = control.cast::<IAudioSessionControl2>() else { continue };
                 let Ok(pid) = c2.GetProcessId() else { continue };
                 let Some(exe) = exe_stem(pid) else { continue };
-                if !keys.iter().any(|k| *k == exe || (exe.len() >= 4 && k.starts_with(&exe))) {
+                if !matches_app_exe(keys, &exe) {
                     continue;
                 }
                 if let Ok(v) = control.cast::<ISimpleAudioVolume>() {
@@ -212,9 +217,18 @@ fn app_keys(app_id: &str, friendly: &str) -> Vec<String> {
     keys
 }
 
+/// True when a process name matches the media app and is not a web browser
+/// (changing a browser's volume would affect every tab, including streams).
+fn matches_app_exe(keys: &[String], exe: &str) -> bool {
+    if crate::media::is_browser(exe) {
+        return false;
+    }
+    keys.iter().any(|k| *k == exe || (exe.len() >= 4 && k.starts_with(exe)))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::app_keys;
+    use super::{app_keys, matches_app_exe};
 
     #[test]
     fn keys() {
@@ -224,5 +238,17 @@ mod tests {
         assert!(has("MSEdge", "Edge", "msedge"));
         assert!(has("308046B0AF4A39CB", "Firefox", "firefox"));
         assert!(has(r"C:\Apps\vlc.exe", "VLC", "vlc"));
+    }
+
+    #[test]
+    fn skips_browser_volume() {
+        let spotify = app_keys("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", "Spotify");
+        assert!(matches_app_exe(&spotify, "spotify"));
+        let brave = app_keys("Brave", "Brave");
+        assert!(!matches_app_exe(&brave, "brave"));
+        let firefox = app_keys("308046B0AF4A39CB", "Firefox");
+        assert!(!matches_app_exe(&firefox, "firefox"));
+        let edge = app_keys("MSEdge", "Edge");
+        assert!(!matches_app_exe(&edge, "msedge"));
     }
 }

@@ -14,7 +14,7 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
-use windows::Media::MediaPlaybackAutoRepeatMode;
+use windows::Media::{MediaPlaybackAutoRepeatMode, MediaPlaybackType};
 use windows::Storage::Streams::IRandomAccessStream;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
@@ -186,8 +186,10 @@ pub fn spawn(hwnd: HWND, shared: Arc<Mutex<MediaInfo>>, lyrics: lyrics::Shared) 
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
-            let session = manager.as_ref().and_then(|m| m.GetCurrentSession().ok());
-            let mut info = session.as_ref().and_then(|s| read(s).ok()).unwrap_or_default();
+            let (session, mut info) = match manager.as_ref().and_then(pick_session) {
+                Some((s, info)) => (Some(s), info),
+                None => (None, MediaInfo::default()),
+            };
 
             let new_key = info.key();
             if new_key != key {
@@ -228,10 +230,39 @@ pub fn spawn(hwnd: HWND, shared: Arc<Mutex<MediaInfo>>, lyrics: lyrics::Shared) 
     tx
 }
 
-fn read(session: &Session) -> Result<MediaInfo> {
+/// Picks the best media session across all active apps, ignoring browser
+/// livestreams and non-music videos and preferring dedicated music players.
+fn pick_session(m: &Manager) -> Option<(Session, MediaInfo)> {
+    let current_id = m
+        .GetCurrentSession()
+        .ok()
+        .and_then(|s| s.SourceAppUserModelId().ok())
+        .map(|s| s.to_string());
+    let sessions = m.GetSessions().ok()?;
+    let mut best: Option<((bool, bool, bool), Session, MediaInfo)> = None;
+    for session in sessions {
+        let Ok((info, is_video)) = read(&session) else { continue };
+        if is_ignored(&info.app_id, &info.title, &info.artist, info.duration_ms, is_video) {
+            continue;
+        }
+        let is_current = current_id.as_deref() == Some(info.app_id.as_str());
+        let rank = session_rank(&info.app_id, info.playing, is_current);
+        if best.as_ref().is_none_or(|(b, _, _)| rank > *b) {
+            best = Some((rank, session, info));
+        }
+    }
+    best.map(|(_, s, info)| (s, info))
+}
+
+fn read(session: &Session) -> Result<(MediaInfo, bool)> {
     let props = session.TryGetMediaPropertiesAsync()?.join()?;
     let playback = session.GetPlaybackInfo()?;
     let status = playback.PlaybackStatus()?;
+    let is_video = playback
+        .PlaybackType()
+        .and_then(|r| r.Value())
+        .ok()
+        == Some(MediaPlaybackType::Video);
     let shuffle = playback.IsShuffleActive().and_then(|r| r.Value()).ok();
     let repeat = playback.AutoRepeatMode().and_then(|r| r.Value()).ok().map(|m| match m {
         MediaPlaybackAutoRepeatMode::List => RepeatMode::All,
@@ -256,20 +287,23 @@ fn read(session: &Session) -> Result<MediaInfo> {
         position_ms = position_ms.min(duration_ms);
     }
     let app_id = session.SourceAppUserModelId()?.to_string();
-    Ok(MediaInfo {
-        available: true,
-        playing,
-        title: props.Title()?.to_string(),
-        artist: clean_artist(&props.Artist()?.to_string()),
-        source: friendly_source(&app_id),
-        app_id,
-        duration_ms,
-        position_ms,
-        sampled: Some(Instant::now()),
-        art: None,
-        shuffle,
-        repeat,
-    })
+    Ok((
+        MediaInfo {
+            available: true,
+            playing,
+            title: props.Title()?.to_string(),
+            artist: clean_artist(&props.Artist()?.to_string()),
+            source: friendly_source(&app_id),
+            app_id,
+            duration_ms,
+            position_ms,
+            sampled: Some(Instant::now()),
+            art: None,
+            shuffle,
+            repeat,
+        },
+        is_video,
+    ))
 }
 
 /// Decodes the session thumbnail into a centred square of `ART_SIZE` pixels.
@@ -299,7 +333,10 @@ fn read_art(session: &Session) -> Result<Vec<u8>> {
 }
 
 fn run(m: &Manager, cmd: Cmd) -> Result<()> {
-    let session = m.GetCurrentSession()?;
+    let session = match pick_session(m) {
+        Some((s, _)) => s,
+        None => m.GetCurrentSession()?,
+    };
     let op = match cmd {
         Cmd::Prev => session.TrySkipPreviousAsync()?,
         Cmd::PlayPause => session.TryTogglePlayPauseAsync()?,
@@ -317,6 +354,94 @@ fn run(m: &Manager, cmd: Cmd) -> Result<()> {
     };
     op.join()?;
     Ok(())
+}
+
+/// Priority for picking among multiple media sessions:
+/// playing sessions first, then dedicated music players, then Windows' current session.
+fn session_rank(app_id: &str, playing: bool, is_current: bool) -> (bool, bool, bool) {
+    (playing, is_music_app(app_id), is_current)
+}
+
+/// Filters out livestreams and non-music browser videos (e.g. Kick, Twitch)
+/// so they do not hijack now-playing or hide lyrics from a background player.
+fn is_ignored(app_id: &str, title: &str, artist: &str, duration_ms: u64, is_video: bool) -> bool {
+    if title.trim().is_empty() {
+        return true;
+    }
+    if !is_browser(app_id) {
+        return false;
+    }
+    is_video || artist.trim().is_empty() || duration_ms == 0 || is_stream_platform(title, artist)
+}
+
+fn is_stream_platform(title: &str, artist: &str) -> bool {
+    let t = title.to_lowercase();
+    let a = artist.trim().to_lowercase();
+    const HOSTS: &[&str] = &["kick", "twitch", "rumble", "trovo", "dlive"];
+    if HOSTS.iter().any(|h| a == *h || a == format!("{h}.com") || a == format!("{h}.tv")) {
+        return true;
+    }
+    const SUFFIXES: &[&str] = &[
+        " - kick", " | kick", " on kick",
+        " - twitch", " | twitch", " on twitch",
+        " - rumble", " | rumble",
+        " - trovo", " | trovo",
+    ];
+    SUFFIXES.iter().any(|s| t.ends_with(s))
+}
+
+fn is_music_app(app_id: &str) -> bool {
+    let lower = app_id.to_lowercase();
+    const APPS: &[&str] = &[
+        "spotify",
+        "applemusic",
+        "itunes",
+        "deezer",
+        "tidal",
+        "foobar2000",
+        "musicbee",
+        "aimp",
+        "zunemusic",
+        "youtubemusic",
+        "youtube music",
+        "soundcloud",
+        "qobuz",
+        "amazonmusic",
+        "winamp",
+        "plexamp",
+        "dopamine",
+        "strawberry",
+        "clementine",
+        "audacious",
+        "yandexmusic",
+    ];
+    APPS.iter().any(|k| lower.contains(k))
+}
+
+pub(crate) fn is_browser(app_id: &str) -> bool {
+    if is_music_app(app_id) {
+        return false;
+    }
+    let lower = app_id.to_lowercase();
+    if lower == "edge" {
+        return true;
+    }
+    const BROWSERS: &[&str] = &[
+        "chrome",
+        "msedge",
+        "brave",
+        "firefox",
+        "opera",
+        "vivaldi",
+        "zen",
+        "waterfox",
+        "librewolf",
+        "thebrowsercompany",
+        "floorp",
+        "chromium",
+        "thorium",
+    ];
+    BROWSERS.iter().any(|k| lower.contains(k))
 }
 
 /// YouTube channels show up as "Artist - Topic" or "ArtistVEVO".
@@ -373,5 +498,33 @@ mod tests {
     fn artists() {
         assert_eq!(clean_artist("Meyra - Topic"), "Meyra");
         assert_eq!(clean_artist("ArtistVEVO"), "Artist");
+    }
+
+    #[test]
+    fn filters_browser_streams() {
+        // Kick / generic browser livestream with no artist is ignored.
+        assert!(is_ignored("Brave", "Some Live Stream", "", 13_359_000, false));
+        // Browser stream with 0 duration (e.g. YouTube Live) is ignored.
+        assert!(is_ignored("Chrome", "Live Radio", "Channel", 0, false));
+        // Browser video playback type is ignored.
+        assert!(is_ignored("MSEdge", "Stream", "Streamer", 600_000, true));
+        // Explicit streaming platform markers are ignored even with artist + duration.
+        assert!(is_ignored("Brave", "Ranked Grind - Twitch", "Streamer", 600_000, false));
+        assert!(is_ignored("Brave", "Just Chatting", "Kick", 600_000, false));
+        // Browser music (YouTube / YouTube Music / Spotify Web) is kept.
+        assert!(!is_ignored("Brave", "Blinding Lights", "The Weeknd", 200_000, false));
+        // Dedicated music apps are never filtered by browser rules.
+        assert!(!is_ignored("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", "Track", "", 0, false));
+    }
+
+    #[test]
+    fn prefers_playing_music_app() {
+        let spotify = "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify";
+        // Playing Spotify beats playing browser even if Windows considers browser current.
+        assert!(session_rank(spotify, true, false) > session_rank("Brave", true, true));
+        // Playing browser music still beats paused Spotify.
+        assert!(session_rank("Brave", true, true) > session_rank(spotify, false, false));
+        // Paused Spotify beats paused browser.
+        assert!(session_rank(spotify, false, false) > session_rank("Brave", false, true));
     }
 }
